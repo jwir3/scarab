@@ -21,6 +21,7 @@ logging.basicConfig(
 # Use one rule to determine the next collision. In the current draft, \(S_{n+1}\) is selected using the existence of a ceiling intersection, while \(x_{n+1}\) is selected using the local slope indicator \(I(\psi_n,\theta_n)\). These rules can disagree. For example, take \(y(x)=2+\cos x\) and a ray leaving the ceiling at \((0,3)\) with slope \(-0.1\) toward the right. The indicator returns \(0\), but the ray hits the ceiling again before reaching the floor. Ask him to use this as a test case and reformulate the map in terms of travel time along the ray. The smallest positive time to a valid boundary intersection should determine both the next wall and the collision point. This also gives him a way to handle vertical rays and upward rays leaving the ceiling, for which the current floor-based search interval breaks down.
 
 Y_0 = 1.0
+# D = 0.6
 D = 0.001
 # K = np.pi / 2.0
 K = 1.0
@@ -61,6 +62,10 @@ THETA_MIN = 0.1
 THETA_MAX = 179.9
 
 ## Some Utility Functions
+def get_u_for_theta(theta):
+    p = np.cos(theta)
+    return np.sign(p) * (1.0 - abs(p))
+
 def get_gamma_for_theta(theta, guide):
     # If the physical ray is traveling left (angle > 90 degrees / pi/2 radians)
     if theta > (np.pi / 2.0):
@@ -78,8 +83,7 @@ def get_Xn_for_x(x, guide):
 
 def plot_normal_at_x(guide, x_normal=0.0):
     y_normal = guide.boundary(x_normal)
-    n = np.asarray(guide.get_normal_at_x(x_normal), dtype=float) # get the normal vector at x_normal
-    n /= np.linalg.norm(n) # normalize
+    n = np.asarray(guide.inward_normal(True, x_normal), dtype=float)
     normal_half_length = 0.5
 
     plt.plot(
@@ -91,11 +95,17 @@ def plot_normal_at_x(guide, x_normal=0.0):
     plt.plot(x_normal, y_normal, "yo")
 
 def plot_waveguide_boundary(guide):
-    x_coords = np.linspace(0, GRAPHICAL_PERIODS * guide.period(), 500)
-    y_coords = [guide.boundary(x) for x in x_coords]
-
     # Set up the figure with a custom width and height
+    # Option A: fill a tall window by relaxing equal aspect
     fig, ax = plt.subplots(figsize=(12, 4.5))
+    ax.set_aspect('auto')  # or e.g. ax.set_aspect(3.0) for a fixed vertical stretch
+
+    # Option B (alternative): keep 1:1 angles and size the window to the data
+    # fig_height = max(2.2, 12.0 * (height / width) + 1.0)
+    # fig, ax = plt.subplots(figsize=(12, fig_height))
+    # ax.set_aspect('equal')
+
+    # fig, ax = plt.subplots(figsize=(12, 4.5))
     fig.canvas.manager.set_window_title("Trajectory Diagram") # type: ignore
 
     x_coords = np.linspace(0, GRAPHICAL_PERIODS * guide.period(), 500)
@@ -109,27 +119,22 @@ def plot_waveguide_boundary(guide):
     ax.set_title("Dynamical Waveguide Geometry")
     ax.grid(True)
 
-    # Enforce true geometry without squashing the window
-    ax.set_aspect('equal')
-
 def plot_wrapped_ray(guide, x_start, y_start, x_end, theta, y_end):
-    # Ensure wrapping maps perfectly to your defined graphical bounds
     width = GRAPHICAL_PERIODS * guide.period()
-
-    slope = np.tan(theta)
-    step_dir = 1 if x_end > x_start else -1
     label = "Wrapped Ray"
 
-    # Calculate which periodic 'tile' the start and end points fall into
     start_tile = int(np.floor(x_start / width))
     end_tile = int(np.floor(x_end / width))
 
-    # 0. Base Case: The ray does not cross a visual boundary
     logging.debug(f"({x_start}, {y_start}) -> ({x_end}, {y_end})")
 
-    if start_tile == end_tile:
+    # 0. Base Case: Ray stays inside one tile (also handles vertical rays safely)
+    if start_tile == end_tile or abs(np.cos(theta)) < 1e-12:
         plt.plot([x_start % width, x_end % width], [y_start, y_end], 'b-', label=label)
         return
+
+    slope = np.sin(theta) / np.cos(theta)
+    step_dir = 1 if x_end > x_start else -1
 
     current_x_global = x_start
     current_y = y_start
@@ -209,7 +214,7 @@ def compute_trajectory(guide, x_start, theta_n_deg=45.0, iters=1, should_plot=Tr
 def plot_trajectory_space(guide):
     plot_waveguide_boundary(guide)
     # compute_trajectory(guide, x_start=1.3, theta_n_deg=45, iters=20, should_plot=True)
-    compute_trajectory(guide, x_start=6.33571276243665, theta_n_deg=-4.088981432330988 * 180/np.pi, iters=3)
+    # compute_trajectory(guide, x_start=6.33571276243665, theta_n_deg=-4.088981432330988 * 180/np.pi, iters=3)
     # compute_trajectory(guide, x_start=1.0, theta_n_deg=30, iters=2)
     # compute_trajectory(guide, x_start=3.0, theta_n_deg=25, iters=2)
 
@@ -284,27 +289,23 @@ def plot_phase_space(guide):
     # x_coords = phase_space.get_x_coordinates_for_slice(False)
     # theta_coords = phase_space.get_theta_coordinates_for_slice(False)
 
-    gammas = []
-    Xs = []
-    for x in x_coords:
-        Xn = get_Xn_for_x(x, guide)
-        Xs.append(Xn)
+    us = [get_u_for_theta(theta) for theta in theta_coords]
+    Xs = [get_Xn_for_x(x, guide) for x in x_coords]
 
-    for theta in theta_coords:
-        gamma = get_gamma_for_theta(theta, guide)
-        gammas.append(gamma)
+    # Map gamma_bound into the corresponding canonical u viewport
+    u_bound = 1.0 - np.cos(gamma_bound * guide.get_wavenumber())
 
-    fig, ax = plt.subplots(figsize=(6,6))
-    fig.canvas.manager.set_window_title("Phase Space Diagram") # type: ignore
-    ax.set_title(f"Phase Space for " + "$\\delta$" + f"={D/Y_0}")
+    fig, ax = plt.subplots(figsize=(7, 7))
+    fig.canvas.manager.set_window_title("Canonical Phase Space Diagram")  # type: ignore
+    ax.set_title(f"Canonical Phase Space for $\\delta$={D/Y_0}")
     ax.set_xlabel("$X_{n}$")
-    ax.set_ylabel("$\\gamma$")
+    ax.set_ylabel("$u_n = \\mathrm{sgn}(\\cos\\theta_n)(1 - |\\cos\\theta_n|)$")
 
-    # Compute the limits of what we're looking at
     ax.set_xlim(x_graph_min, x_graph_max)
-    ax.set_ylim(gamma_graph_min, gamma_graph_max)
-    ax.plot(Xs, gammas, "b.", markersize=.1)
+    ax.set_ylim(-u_bound, u_bound)
+    ax.plot(Xs, us, "b.", markersize=0.1)
     plt.show()
+
 
 if __name__ == "__main__":
     #### START MAIN CODE ###

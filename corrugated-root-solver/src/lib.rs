@@ -177,6 +177,72 @@ impl Waveguide {
         }
     }
 
+    /// Finds the time of flight (tau) for a ray departing either the floor or the ceiling and
+    /// moving towards another intersection.
+    ///
+    /// * `s_n` - A boolean indicating whether the ray starts on the floor (true) or ceiling (false).
+    /// * `x_n` - The horizontal starting coordinate of the ray.
+    /// * `y_n` - The vertical starting coordinate of the ray.
+    /// * `vx` - The horizontal velocity of the ray.
+    /// * `vy` - The vertical velocity of the ray.
+    ///
+    /// Returns an `Option<f64>` containing the time of flight (tau) if a valid intersection is
+    /// found, or `None` if no intersection occurs.
+    pub fn find_ceiling_tau(&self, s_n: bool, x_n: f64, y_n: f64, vx: f64, vy: f64) -> Option<f64> {
+        // A ray departing the floor must travel upward
+        if !s_n && vy <= 0.0 {
+            return None;
+        }
+
+        let tau_start = if s_n {
+            1e-9
+        } else {
+            ((self.y0 - self.d) / vy).max(0.0)
+        };
+
+        let tau_max = if !s_n {
+            (self.y0 + self.d) / vy
+        } else if vy < 0.0 {
+            -y_n / vy // tau_floor
+        } else if vy > 0.0 {
+            (self.y0 + self.d - y_n) / vy
+        } else {
+            // Purely horizontal ray starting on the ceiling (vy == 0.0)
+            self.period() / vx.abs()
+        };
+
+        if tau_max <= tau_start {
+            return None;
+        }
+
+        let step_tau = if vx.abs() > 1e-12 {
+            (self.period() / 4.0) / vx.abs()
+        } else {
+            tau_max - tau_start
+        };
+
+        let g = build_tof_closure(x_n, y_n, vx, vy, self.y0, self.d, self.k);
+
+        let mut tau_curr = tau_start;
+        let mut g_curr = g(tau_curr);
+
+        while tau_curr < tau_max {
+            let tau_next = (tau_curr + step_tau).min(tau_max);
+            let g_next = g(tau_next);
+
+            if g_curr * g_next <= 0.0 {
+                let eps = 1e-12_f64.max(tau_curr.abs() * 1e-13);
+                let mut convergency = SimpleConvergency { eps, max_iter: 100 };
+                return find_root_brent(tau_curr, tau_next, &g, &mut convergency).ok();
+            }
+
+            tau_curr = tau_next;
+            g_curr = g_next;
+        }
+
+        None
+    }
+
     // This is a ray from the floor, with an angle of theta_n, that intersects the waveguide at
     // some x point.
     pub fn intersect_from_floor(&self, x_a: f64, theta_n: f64) -> Option<f64> {
@@ -345,6 +411,60 @@ impl Waveguide {
         vec2_normalized(v1)
     }
 
+    /// Returns the inward-pointing unit normal vector (nx, ny) at boundary position x.
+    pub fn inward_normal(&self, s: bool, x: f64) -> (f64, f64) {
+        if !s {
+            // Flat floor: normal points straight up into the waveguide
+            (0.0, 1.0)
+        } else {
+            // Corrugated ceiling: orthogonal to tangent (1, y'(x)), pointing downward
+            let dy = self.derivative(x);
+            let norm = dy.hypot(1.0);
+            (dy / norm, -1.0 / norm)
+        }
+    }
+
+    /// Iterate the map using the geometric approach in canonical conjugate coordinates (s, p).
+    pub fn iterate_map_geometric(
+        &self,
+        s_n: bool,
+        x_n: f64,
+        theta_n: f64,
+    ) -> Option<(bool, f64, f64, f64, f64)> {
+        // 1. Reconstruct starting height and unit velocity vector
+        let y_n = if s_n { self.boundary(x_n) } else { 0.0 };
+        let (vy, vx) = theta_n.sin_cos();
+
+        // 2. Compute candidate flight times to the floor and ceiling
+        let tau_floor = if s_n && vy < 0.0 {
+            -y_n / vy
+        } else {
+            f64::INFINITY
+        };
+
+        let (s_np1, tau_n) = match self.find_ceiling_tau(s_n, x_n, y_n, vx, vy) {
+            Some(tau_ceil) if tau_ceil < tau_floor => (true, tau_ceil),
+            _ if tau_floor.is_finite() => (false, tau_floor),
+            _ => return None,
+        };
+
+        // 3. Advance ray position linearly
+        let x_np1_raw = x_n + tau_n * vx;
+        let x_np1 = x_np1_raw.rem_euclid(self.period() * self.graphical_periods());
+        let y_np1 = if s_np1 { self.boundary(x_np1) } else { 0.0 };
+
+        // 4. Specular reflection: v_{n+1} = v_n - 2 (v_n . n) n
+        let (nx, ny) = self.inward_normal(s_np1, x_np1_raw);
+        let dot = vx * nx + vy * ny;
+        let vx_np1 = vx - 2.0 * dot * nx;
+        let vy_np1 = vy - 2.0 * dot * ny;
+
+        // 5. Convert reflected velocity back to global angle in (-pi, pi]
+        let theta_np1 = vy_np1.atan2(vx_np1);
+
+        Some((s_np1, x_np1_raw, x_np1, theta_np1, y_np1))
+    }
+
     /**
      * The main workhorse of the simulation. This function takes the current state of the ray,
      * (x_n, theta_n), and computes the next state of the ray, (S_n+1, x_n+1_raw, x_n+1, theta_n+1).
@@ -413,7 +533,8 @@ impl Waveguide {
 
         for i in 0..iters {
             debug!("Initiating iteration: {}", i);
-            let iteration_result = self.iterate_map(s_start, x_start, theta_start);
+            // let iteration_result = self.iterate_map(s_start, x_start, theta_start);
+            let iteration_result = self.iterate_map_geometric(s_start, x_start, theta_start);
             if iteration_result.is_none() {
                 break;
             }
@@ -504,6 +625,18 @@ pub fn build_root_seeking_closure(
     move |x: f64| y_a + theta.tan() * (x - x_a) - y_0 - d * (k * x).cos()
 }
 
+pub fn build_tof_closure(
+    x_n: f64,
+    y_n: f64,
+    vx: f64,
+    vy: f64,
+    y0: f64,
+    d: f64,
+    k: f64,
+) -> impl Fn(f64) -> f64 {
+    move |tau: f64| (y_n + tau * vy) - (y0 + d * (k * (x_n + tau * vx)).cos())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,6 +645,92 @@ mod tests {
     use std::f64::consts::PI;
 
     const EPSILON: f64 = 1e-10;
+
+    /// Helper that verifies two map outputs match, comparing unit velocity
+    /// components so 2*pi angle wrapping does not cause false failures.
+    fn assert_steps_match(
+        legacy: (bool, f64, f64, f64, f64),
+        geometric: (bool, f64, f64, f64, f64),
+        label: &str,
+    ) {
+        let (s_a, x_raw_a, x_a, theta_a, y_a) = legacy;
+        let (s_b, x_raw_b, x_b, theta_b, y_b) = geometric;
+
+        assert_eq!(s_a, s_b, "{label}: surface state s_np1 mismatch");
+        assert_abs_diff_eq!(x_raw_a, x_raw_b, epsilon = 1e-8);
+        assert_abs_diff_eq!(x_a, x_b, epsilon = 1e-8);
+        assert_abs_diff_eq!(y_a, y_b, epsilon = 1e-8);
+        assert_abs_diff_eq!(theta_a.cos(), theta_b.cos(), epsilon = 1e-8);
+        assert_abs_diff_eq!(theta_a.sin(), theta_b.sin(), epsilon = 1e-8);
+    }
+
+    #[test]
+    fn test_geometric_matches_legacy_single_steps() {
+        let mut waveguide = Waveguide::new(2.0, 0.73, std::f64::consts::PI / 2.0, 2);
+
+        // Floor departures (89 deg, 45 deg, 25 deg) plus the Iteration 7
+        // ceiling global-shadowing case.
+        let cases = [
+            ("floor (1.0, 89 deg)", false, 1.0, 89.0_f64.to_radians()),
+            ("floor (1.3, 45 deg)", false, 1.3, 45.0_f64.to_radians()),
+            ("floor (3.0, 25 deg)", false, 3.0, 25.0_f64.to_radians()),
+            (
+                "ceiling global shadowing",
+                true,
+                4.097784350252917,
+                -2.9785129236040566,
+            ),
+        ];
+
+        for (label, s_n, x_n, theta_n) in cases {
+            let legacy = waveguide
+                .iterate_map(s_n, x_n, theta_n)
+                .unwrap_or_else(|| panic!("{label}: legacy map returned None"));
+            let geometric = waveguide
+                .iterate_map_geometric(s_n, x_n, theta_n)
+                .unwrap_or_else(|| panic!("{label}: geometric map returned None"));
+
+            assert_steps_match(legacy, geometric, label);
+        }
+    }
+
+    #[test]
+    fn test_geometric_matches_legacy_multi_bounce_trajectory() {
+        let waveguide = Waveguide::new(2.0, 0.73, std::f64::consts::PI / 2.0, 2);
+
+        let mut state = (false, 1.0, 89.0_f64.to_radians());
+
+        for step in 0..20 {
+            let res_legacy = waveguide
+                .iterate_map(state.0, state.1, state.2)
+                .unwrap_or_else(|| panic!("legacy map terminated at step {step}"));
+            let res_geo = waveguide
+                .iterate_map_geometric(state.0, state.1, state.2)
+                .unwrap_or_else(|| panic!("geometric map terminated at step {step}"));
+
+            assert_steps_match(res_legacy, res_geo, &format!("bounce {step}"));
+
+            // Advance the shared state so chaotic divergence from prior
+            // 1e-10 solver tolerances does not compound across steps.
+            state = (res_geo.0, res_geo.2, res_geo.3);
+        }
+    }
+
+    #[test]
+    fn test_geometric_handles_vertical_ray() {
+        let waveguide = Waveguide::new(2.0, 0.73, std::f64::consts::PI / 2.0, 2);
+
+        // Launch straight up at a corrugation trough (x = 2.0, where y'(x) = 0).
+        // The legacy tan(theta) map cannot evaluate this case cleanly.
+        let (s_np1, x_np1_raw, _x_np1, theta_np1, y_np1) = waveguide
+            .iterate_map_geometric(false, 2.0, std::f64::consts::FRAC_PI_2)
+            .expect("vertical ray should hit the ceiling");
+
+        assert!(s_np1);
+        assert_abs_diff_eq!(x_np1_raw, 2.0, epsilon = 1e-8);
+        assert_abs_diff_eq!(y_np1, waveguide.boundary(2.0), epsilon = 1e-8);
+        assert_abs_diff_eq!(theta_np1, -std::f64::consts::FRAC_PI_2, epsilon = 1e-8);
+    }
 
     #[test]
     fn test_period_is_4() {
