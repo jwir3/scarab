@@ -2,7 +2,9 @@ import numpy as np
 import matplotlib.pyplot as plt
 import os
 import logging
+import argparse
 from corrugated_root_solver import Waveguide  # type: ignore
+from pathlib import Path
 
 # Retrieve the environment variable set by our .envrc file
 log_level_str = os.environ.get("LOG_LEVEL", "info").upper()
@@ -17,13 +19,7 @@ logging.basicConfig(
     datefmt='%Y-%m-%dT%H:%M:%SZ'
 )
 
-# Chat GPT Recommendation:
-# Use one rule to determine the next collision. In the current draft, \(S_{n+1}\) is selected using the existence of a ceiling intersection, while \(x_{n+1}\) is selected using the local slope indicator \(I(\psi_n,\theta_n)\). These rules can disagree. For example, take \(y(x)=2+\cos x\) and a ray leaving the ceiling at \((0,3)\) with slope \(-0.1\) toward the right. The indicator returns \(0\), but the ray hits the ceiling again before reaching the floor. Ask him to use this as a test case and reformulate the map in terms of travel time along the ray. The smallest positive time to a valid boundary intersection should determine both the next wall and the collision point. This also gives him a way to handle vertical rays and upward rays leaving the ceiling, for which the current floor-based search interval breaks down.
-
 Y_0 = 1.0
-# D = 0.6
-D = 0.001
-# K = np.pi / 2.0
 K = 1.0
 
 # Flag that outputs debug information in the command line. This can be VERY verbose, so be careful.
@@ -45,18 +41,6 @@ ITERATIONS=1000
 
 X_MIN=0
 X_MAX=6.0
-
-# Leonel 2007 uses a "shortcut" where negative gamma indicates an upward pointing ray. However, we
-# can't directly put negative theta into our simulation because we're not using this shortcut.
-# Instead, we break it into two sections:
-# 171.9 deg - 179.9 deg
-# 0.1 deg - 8.1 deg
-LEONEL_THETA_MIN_1=0.1
-LEONEL_THETA_MAX_1=8.1
-LEONEL_THETA_MIN_2=171.9
-LEONEL_THETA_MAX_2=179.9
-
-LEONEL_REPRODUCTION=(D/Y_0) <= 0.001
 
 THETA_MIN = 0.1
 THETA_MAX = 179.9
@@ -211,68 +195,31 @@ def compute_trajectory(guide, x_start, theta_n_deg=45.0, iters=1, should_plot=Tr
                 plot_normal_at_x(guide, x_normal=n)
         iter_count = iter_count + 1
 
-def plot_trajectory_space(guide):
+def plot_trajectory_space(guide, x_s=1.3, theta_s=45.0, iters=20, should_plot=True):
     plot_waveguide_boundary(guide)
-    # compute_trajectory(guide, x_start=1.3, theta_n_deg=45, iters=20, should_plot=True)
-    # compute_trajectory(guide, x_start=6.33571276243665, theta_n_deg=-4.088981432330988 * 180/np.pi, iters=3)
-    # compute_trajectory(guide, x_start=1.0, theta_n_deg=30, iters=2)
-    # compute_trajectory(guide, x_start=3.0, theta_n_deg=25, iters=2)
+    compute_trajectory(guide, x_start=x_s, theta_n_deg=theta_s, iters=iters, should_plot=should_plot)
 
-def plot_phase_space(guide):
+def plot_phase_space(guide, delta, output_path=None):
     width = GRAPHICAL_PERIODS * guide.period()
-
     phase_space = []
-    # When we are reproducing Leonel's results, we need to do two separate things: First, we need to
-    # encode the inputs as gamma and Xn. Because Leonel uses a "shortcut" where left-pointing rays
-    # have a negative gamma, we also want to split this into two separate segments that are
-    # evaluated, since our implementation doesn't allow for negative theta values (it considers them
-    # to be going into the flat surface).
-    #
-    # Second, we need to only visualize the small space where the mixing occurs. As such, we
-    # hard-code the dimensions of the graph to match Leonel's original specification.
-    delta = D / Y_0
 
-    # Calculate the strict physical shadowing threshold
     gamma_threshold = np.arctan(delta * guide.get_wavenumber()) / guide.get_wavenumber()
-
-    # Unify the viewport: Ensure the window is never smaller than Leonel's 0.09,
-    # but scales up (e.g., by 1.5x) when the shadowing threshold exceeds it.
     gamma_bound = max(0.09, 1.5 * gamma_threshold)
 
-    gamma_graph_min = -gamma_bound
-    gamma_graph_max = gamma_bound
     x_graph_min = X_MIN
     x_graph_max = X_MAX
 
-    # Convert the unified gamma limits into physical degrees
     theta_max_degs = gamma_bound * guide.get_wavenumber() * (180.0 / np.pi)
 
-    # Create concentrated seeds for the right and left halves of the visible phase space
     theta_starts_right = np.linspace(0.1, theta_max_degs, SEGMENTS)
     theta_starts_left = np.linspace(180.0 - theta_max_degs, 179.9, SEGMENTS)
-
-    # Concentrated seeds to map the regular invariant curves near gamma = 0
-    theta_starts_whispering_right = np.linspace(0.01, 0.09, 10)
-    theta_starts_whispering_left = np.linspace(179.90, 179.99, 10)
-
     x_starts = np.linspace(X_MIN, X_MAX, SEGMENTS)
 
-    initial_conditions = []
-    for x_start in x_starts:
-        for theta_start in theta_starts_right:
-            # compute_trajectory(guide, x_start=x_start, theta_n_deg=theta_start, iters=ITERATIONS, should_plot=False, phase_space=phase_space)
-            initial_conditions.append((x_start, theta_start))
-        for theta_start in theta_starts_left:
-            # compute_trajectory(guide, x_start=x_start, theta_n_deg=theta_start, iters=ITERATIONS, should_plot=False, phase_space=phase_space)
-            initial_conditions.append((x_start, theta_start))
-
-        for theta_start in theta_starts_whispering_left:
-            # compute_trajectory(guide, x_start=x_start, theta_n_deg=theta_start, iters=ITERATIONS, should_plot=False, phase_space=phase_space)
-            initial_conditions.append((x_start, theta_start))
-
-        for theta_start in theta_starts_whispering_right:
-            # compute_trajectory(guide, x_start=x_start, theta_n_deg=theta_start, iters=ITERATIONS, should_plot=False, phase_space=phase_space)
-            initial_conditions.append((x_start, theta_start))
+    initial_conditions = [
+        (x_start, theta_start)
+        for x_start in x_starts
+        for theta_start in np.concatenate([theta_starts_right, theta_starts_left])
+    ]
 
     results = guide.compute_multiple_trajectories(initial_conditions, ITERATIONS)
     for result in results:
@@ -280,14 +227,9 @@ def plot_phase_space(guide):
             (s_n, x_n, theta_n, s_np1, x_np1_raw, theta_np1) = trajectory
             phase_space.append((s_np1, x_np1_raw % width, theta_np1))
 
-    # phase_space = guide.get_phase_space()
-
-    # We only want the x and theta coordinates for when we're intersecting the floor
+    # Filter for floor intersections only
     x_coords = [item[1] for item in phase_space if not item[0]]
     theta_coords = [item[2] for item in phase_space if not item[0]]
-
-    # x_coords = phase_space.get_x_coordinates_for_slice(False)
-    # theta_coords = phase_space.get_theta_coordinates_for_slice(False)
 
     us = [get_u_for_theta(theta) for theta in theta_coords]
     Xs = [get_Xn_for_x(x, guide) for x in x_coords]
@@ -296,24 +238,99 @@ def plot_phase_space(guide):
     u_bound = 1.0 - np.cos(gamma_bound * guide.get_wavenumber())
 
     fig, ax = plt.subplots(figsize=(7, 7))
-    fig.canvas.manager.set_window_title("Canonical Phase Space Diagram")  # type: ignore
-    ax.set_title(f"Canonical Phase Space for $\\delta$={D/Y_0}")
+    ax.set_title(f"Canonical Phase Space for $\\delta = {delta:.6f}$")
     ax.set_xlabel("$X_{n}$")
     ax.set_ylabel("$u_n = \\mathrm{sgn}(\\cos\\theta_n)(1 - |\\cos\\theta_n|)$")
-
     ax.set_xlim(x_graph_min, x_graph_max)
     ax.set_ylim(-u_bound, u_bound)
     ax.plot(Xs, us, "b.", markersize=0.1)
-    plt.show()
+
+    if output_path is not None:
+        fig.savefig(output_path, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+    else:
+        fig.canvas.manager.set_window_title("Canonical Phase Space Diagram")  # type: ignore
+        plt.show()
+
+def generate_phase_space_frames(start_delta, end_delta, num_frames, output_dir, log_scale=False):
+    if num_frames < 1:
+        raise ValueError("num_frames must be at least 1.")
+
+    plt.switch_backend("Agg")
+
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    if log_scale:
+        if start_delta <= 0 or end_delta <= 0:
+            raise ValueError("start_delta and end_delta must be > 0 for --log scaling.")
+        deltas = np.geomspace(start_delta, end_delta, num_frames)
+    else:
+        deltas = np.linspace(start_delta, end_delta, num_frames)
+
+    pad_width = max(3, len(str(num_frames)))
+
+    for idx, delta in enumerate(deltas, start=1):
+        d_val = float(delta) * Y_0
+        guide = Waveguide(Y_0, d_val, K, GRAPHICAL_PERIODS)
+        filename = out_path / f"frame_{idx:0{pad_width}d}.png"
+
+        logging.info(f"Rendering frame {idx}/{num_frames} (delta={delta:.6f}) -> {filename}")
+        plot_phase_space(guide, delta=float(delta), output_path=filename)
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Corrugated waveguide visualization tools.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    ps_parser = subparsers.add_parser(
+        "phaseSpace",
+        help="Generate a sequence of canonical phase space PNG frames across a range of delta values.",
+    )
+    ps_parser.add_argument("--start-delta", type=float, help="Starting delta value (d / y_0).")
+    ps_parser.add_argument("--end-delta", type=float, help="Ending delta value (d / y_0).")
+    ps_parser.add_argument("--num-frames", type=int, help="Number of frames to generate.")
+    ps_parser.add_argument("--output-dir", type=str, help="Directory to write PNG frames into.")
+    ps_parser.add_argument(
+        "--log",
+        action="store_true",
+
+        help="Use logarithmic spacing (np.geomspace) for delta instead of linear spacing.",
+    )
+
+    pss_parser = subparsers.add_parser(
+        "phaseSpaceSingle",
+        help="Plot the waveguide phase space, but only a single frame.",
+    )
+    pss_parser.add_argument("--delta", type=float, help="Delta value (d / y_0).")
+
+    traj_parser = subparsers.add_parser(
+        "trajectory",
+        help="Plot the waveguide trajectory space.",
+    )
+    traj_parser.add_argument("--delta", type=float, help="Delta value (d / y_0).")
+    traj_parser.add_argument("--x-start", type=float, default=1.3, help="Starting x-coordinate for the trajectory.")
+    traj_parser.add_argument("--theta-start", type=float, default=45.0, help="Starting angle (in degrees) for the trajectory.")
+    traj_parser.add_argument("--iters", type=int, default=20, help="Number of iterations for the trajectory. Defaults to 20.")
+
+    return parser.parse_args()
 
 
 if __name__ == "__main__":
-    #### START MAIN CODE ###
-    guide = Waveguide(Y_0, D, K, GRAPHICAL_PERIODS)
+    args = parse_args()
 
-    # plot_trajectory_space(guide)
-    plot_phase_space(guide)
-
-    ### END MAIN CODE ###
-
-    plt.show()
+    if args.command == "phaseSpace":
+        generate_phase_space_frames(
+            start_delta=args.start_delta,
+            end_delta=args.end_delta,
+            num_frames=args.num_frames,
+            output_dir=args.output_dir,
+            log_scale=args.log
+        )
+    elif args.command == "phaseSpaceSingle":
+        guide = Waveguide(Y_0, args.delta, K, GRAPHICAL_PERIODS)
+        plot_phase_space(guide, delta=args.delta)
+        plt.show()
+    elif args.command == "trajectory":
+        guide = Waveguide(Y_0, args.delta, K, GRAPHICAL_PERIODS)
+        plot_trajectory_space(guide, x_s=args.x_start, theta_s=args.theta_start, iters=args.iters, should_plot=True)
+        plt.show()
